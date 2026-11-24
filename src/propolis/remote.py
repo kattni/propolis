@@ -14,11 +14,18 @@ sharing Mac's code as a bearer token.
   With ``If-None-Match``, it returns ``304`` if the inbox hasn't changed.
 - ``POST /v1/<action>`` does one thing, such as ``done``, and returns any
   result.
+
+The sharing Mac's own triage wins. The inbox says how far its event log had
+got, as ``position``, and the other Mac sends that back with each change, as
+``since``. If the sharing Mac has triaged something since then, and the change
+would undo or alter that, it isn't made, and the reply is ``409``, saying why.
+The rest of the change is still made.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import hmac
 import json
@@ -33,8 +40,17 @@ from urllib.parse import urlsplit
 import httpx2
 
 from .actions import add_thread, apply_to_threads, label_threads
+from .events import (
+    Event,
+    LabelDefined,
+    Labelled,
+    LabelsReordered,
+    MarkedDone,
+    Unlabelled,
+)
 from .github import GitHubError, reference
-from .store import ATTENTION, Store
+from .state import ThreadState
+from .store import ATTENTION, Store, made_on
 
 #: Where the sharing Mac listens. The tunnel sends its traffic to
 #: http://localhost:PORT.
@@ -44,6 +60,9 @@ MAX_BODY = 64 * 1024
 MAX_THREADS_PER_ACTION = 1000
 MAX_LABEL_NAME = 100
 MAX_REFERENCE = 300
+#: The device named on events the sharing Mac makes for Propolis on another
+#: Mac, so they can be told apart from its own.
+REMOTE_DEVICE = "remote"
 
 
 def new_code() -> str:
@@ -58,6 +77,31 @@ class RemoteError(Exception):
 
 class NotPaired(RemoteError):
     """The other Mac doesn't accept this one's code."""
+
+
+class Conflict(RemoteError):
+    """The other Mac had changed something since this one last saw it, so its
+    change stands, and this one's wasn't made."""
+
+
+def conflict_text(kept: int, total: int) -> str:
+    """Why ``kept`` of ``total`` notifications weren't changed on the other
+    Mac, in words for the user on this one."""
+    if kept == total == 1:
+        return (
+            "The other Mac changed this notification after you last saw it, so "
+            "your change wasn't made."
+        )
+    if kept == total:
+        return (
+            "The other Mac changed these notifications after you last saw them, "
+            "so your change wasn't made."
+        )
+    rest = "one" if total - kept == 1 else str(total - kept)
+    return (
+        f"The other Mac changed {kept} of these {total} notifications after you "
+        f"last saw them, so your change was only made to the other {rest}."
+    )
 
 
 ######################################################################
@@ -91,17 +135,21 @@ class HostAPI:
         store: Store,
         github: Callable[[], object | None],
         on_change: Callable[[str], None],
+        on_conflict: Callable[[str], None],
         on_refresh: Callable[[], None],
     ):
         """
         :param store: The inbox being shared.
         :param github: Returns the GitHub client, or None if not connected.
         :param on_change: Called with a description of each change made.
+        :param on_conflict: Called with what the other Mac tried to change,
+            such as "2 notifications", when this Mac's own change to it wins.
         :param on_refresh: Called when the other Mac asks for a refresh.
         """
         self.store = store
         self.github = github
         self.on_change = on_change
+        self.on_conflict = on_conflict
         self.on_refresh = on_refresh
 
     async def handle(
@@ -118,7 +166,8 @@ class HostAPI:
                     raise BadRequest("The request isn't JSON.") from None
                 if not isinstance(request, dict):
                     raise BadRequest("The request isn't a JSON object.")
-                return await self.act(path.removeprefix(f"{API}/"), request)
+                with made_on(REMOTE_DEVICE):
+                    return await self.act(path.removeprefix(f"{API}/"), request)
             return Response(404, {"error": f"No such request: {method} {path}"})
         except BadRequest as exc:
             return Response(exc.status, {"error": str(exc)})
@@ -134,83 +183,126 @@ class HostAPI:
 
     async def act(self, action: str, request: dict) -> Response:
         store = self.store
+        # Nothing is awaited between this and making the change, so nothing
+        # done here can come in between.
+        here = self._changed_here(request)
 
         if action == "view":
-            # Seeing it in Propolis, and reading it on GitHub.
+            # Seeing it in Propolis, and reading it on GitHub. That doesn't
+            # move it, so it can't conflict.
             return await self._github(
-                request, store.mark_seen, lambda c, i: c.mark_read(i), "read {n}"
+                _thread_ids(request),
+                store.mark_seen,
+                lambda c, i: c.mark_read(i),
+                "read {n}",
             )
         if action == "done":
-            return await self._github(
-                request,
-                store.mark_done,
-                lambda c, i: c.mark_done(i),
-                "marked {n} as done",
+            ids, kept = self._split(request, here, action)
+            response = await self._github(
+                ids, store.mark_done, lambda c, i: c.mark_done(i), "marked {n} as done"
             )
+            return self._kept(kept, ids, response)
         if action == "unsubscribe":
-            # Only GitHub's side: the other Mac marks it as done separately.
-            return await self._github(
-                request,
+            # Only GitHub's side: the other Mac marks it as done separately, so
+            # it conflicts as that would.
+            ids, kept = self._split(request, here, "done")
+            response = await self._github(
+                ids,
                 lambda ids: None,
                 lambda c, i: c.unsubscribe(i),
                 "unsubscribed from {n}",
             )
+            return self._kept(kept, ids, response)
         if action == "label":
-            ids, label_id = _thread_ids(request), self._label_id(request, True)
-            if label_id == ATTENTION:
+            label_id = self._label_id(request, True)
+            ids, kept = self._split(request, here, action, label_id)
+            if ids and label_id == ATTENTION:
                 store.set_attention(ids, True)
-                return self._changed(f"flagged {_count(ids)} for Attention required")
-            threads = [t for i in ids if (t := store.get(i))]
-            label = store.label(label_id)
-            await label_threads(store, self.github(), label, threads)
-            return self._changed(f"moved {_count(ids)} to {label.name}")
+                self._tell(f"flagged {_count(ids)} for Attention required")
+            elif ids:
+                threads = [t for i in ids if (t := store.get(i))]
+                label = store.label(label_id)
+                await label_threads(store, self.github(), label, threads)
+                self._tell(f"moved {_count(ids)} to {label.name}")
+            return self._kept(kept, ids)
         if action == "unlabel":
-            ids, label_id = _thread_ids(request), self._label_id(request, True)
-            if label_id == ATTENTION:
+            label_id = self._label_id(request, True)
+            ids, kept = self._split(request, here, action, label_id)
+            if ids and label_id == ATTENTION:
                 store.set_attention(ids, False)
-                return self._changed(f"cleared {_count(ids)} from Attention required")
-            store.set_label(label_id, ids, False)
-            name = store.label(label_id).name
-            return self._changed(f"took {_count(ids)} out of {name}")
+                self._tell(f"cleared {_count(ids)} from Attention required")
+            elif ids:
+                store.set_label(label_id, ids, False)
+                self._tell(f"took {_count(ids)} out of {store.label(label_id).name}")
+            return self._kept(kept, ids)
         if action == "define-label":
             name = _name(request)
             flag = _bool(request, "flag_on_activity", False)
             if request.get("label") is None:
                 label = store.create_label(name, flag=flag)
-                self.on_change(f"added the label {label.name}")
+                self._tell(f"added the label {label.name}")
             else:
-                label = store.edit_label(self._label_id(request), name, flag)
-                self.on_change(f"changed the label {label.name}")
+                label = store.label(self._label_id(request))
+                changes = (" ".join(name.split()), flag) != (label.name, label.flag)
+                if changes and _defined_here(here, label.id):
+                    return self._refuse(
+                        f"the label {label.name}",
+                        f"The other Mac changed the label {label.name} after you "
+                        "last saw it, so your change wasn't made.",
+                    )
+                label = store.edit_label(label.id, name, flag)
+                self._tell(f"changed the label {label.name}")
             return Response(200, {"label": label.id})
         if action == "delete-label":
             label = store.label(self._label_id(request))
+            if _defined_here(here, label.id) or any(
+                isinstance(e, Labelled) and e.label_id == label.id for e in here
+            ):
+                return self._refuse(
+                    f"the label {label.name}",
+                    f"The other Mac changed the label {label.name}, or filed "
+                    "notifications under it, after you last saw it, so it wasn't "
+                    "deleted.",
+                )
             store.delete_label(label.id)
-            return self._changed(f"deleted the label {label.name}")
+            self._tell(f"deleted the label {label.name}")
+            return Response(200, {"ok": True})
         if action == "reorder-labels":
             order = request.get("order")
             if not isinstance(order, list) or not all(
                 isinstance(i, str) for i in order
             ):
                 raise BadRequest("order must be a list of label IDs.")
+            if self._reorders(order) and any(
+                isinstance(e, LabelsReordered) for e in here
+            ):
+                return self._refuse(
+                    "the label order",
+                    "The other Mac reordered the labels after you last saw them, "
+                    "so your order wasn't used.",
+                )
             store.reorder_labels(order)
-            return self._changed("reordered the labels")
+            self._tell("reordered the labels")
+            return Response(200, {"ok": True})
         if action == "add":
             return await self._add(request)
         if action == "refresh":
-            self.on_refresh()
+            _outside(self.on_refresh)
             return Response(200, {"ok": True})
         raise BadRequest(f"No such action: {action!r}", 404)
 
-    async def _github(self, request: dict, local, remote, description: str) -> Response:
+    async def _github(
+        self, ids: list[str], local, remote, description: str
+    ) -> Response:
         """Change threads here, then on GitHub. GitHub's side is best effort:
         if it fails, the change here stands, and the failure is logged."""
         client = self.github()
         if client is None:
             return Response(503, {"error": "That Propolis isn't connected to GitHub."})
-        threads = [t for i in _thread_ids(request) if (t := self.store.get(i))]
+        threads = [t for i in ids if (t := self.store.get(i))]
         failures = await apply_to_threads(self.store, client, threads, local, remote)
         if threads:
-            self.on_change(description.format(n=_count(threads)))
+            self._tell(description.format(n=_count(threads)))
         return Response(200, {"ok": True, "failed": [i for i, _ in failures]})
 
     async def _add(self, request: dict) -> Response:
@@ -226,8 +318,85 @@ class HostAPI:
             return Response(502, {"error": str(exc)})
         label = self.store.label(label_id) if label_id else None
         where = f" to {label.name}" if label else ""
-        self.on_change(f"added {reference(thread)}{where}")
+        self._tell(f"added {reference(thread)}{where}")
         return Response(200, {"thread": thread.id})
+
+    ######################################################################
+    # Conflicts: what this Mac has triaged since the other Mac last looked
+    ######################################################################
+
+    def _changed_here(self, request: dict) -> list[Event]:
+        """What's been done on this Mac since the other Mac's copy of the
+        inbox was made, if the request says when that was."""
+        since = request.get("since")
+        if since is None:
+            return []
+        if type(since) is not int:
+            raise BadRequest("since must be a position in the inbox's history.")
+        return self.store.made_here_since(since)
+
+    def _split(
+        self,
+        request: dict,
+        here: list[Event],
+        action: str,
+        label_id: str | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """The threads a request names: those to change, and those to keep as
+        they are, because this Mac has triaged them since the other Mac last
+        looked, and the change would move them."""
+        triaged = {
+            e.thread_id
+            for e in here
+            if isinstance(e, Labelled | Unlabelled | MarkedDone)
+        }
+        ids, kept = [], []
+        for thread_id in _thread_ids(request):
+            if thread_id in triaged and self._moves(thread_id, action, label_id):
+                kept.append(thread_id)
+            else:
+                ids.append(thread_id)
+        return ids, kept
+
+    def _moves(self, thread_id: str, action: str, label_id: str | None) -> bool:
+        """Whether a change would move a thread: give it a label it doesn't
+        have, take one off, bring it back from done, or mark it as done, which
+        takes its labels off. Doing what's already been done doesn't."""
+        state = self.store.state.threads.get(thread_id) or ThreadState()
+        done = state.done_at is not None
+        if action == "label":
+            return done or label_id not in state.labels
+        if action == "unlabel":
+            return label_id in state.labels
+        return not done or bool(state.labels)  # Marking it as done.
+
+    def _reorders(self, order: list[str]) -> bool:
+        """Whether putting the labels in this order would change it. Any not in
+        it keep their order, after it."""
+        current = [label.id for label in self.store.labels()]
+        given = [i for i in dict.fromkeys(order) if i in current]
+        return given + [i for i in current if i not in given] != current
+
+    def _kept(
+        self, kept: list[str], changed: list[str], response: Response | None = None
+    ) -> Response:
+        """The response to a change to threads, unless some were kept as they
+        are here."""
+        response = response or Response(200, {"ok": True})
+        if not kept or response.status != 200:
+            return response
+        return self._refuse(
+            _count(kept), conflict_text(len(kept), len(kept) + len(changed))
+        )
+
+    def _refuse(self, what: str, message: str) -> Response:
+        """Say that this Mac's change to ``what`` stands, and the other Mac's
+        wasn't made."""
+        _outside(self.on_conflict, what)
+        return Response(409, {"error": message})
+
+    def _tell(self, description: str) -> None:
+        _outside(self.on_change, description)
 
     def _label_id(self, request: dict, attention: bool = False) -> str:
         """The label a request names. ``attention`` allows Attention required."""
@@ -238,9 +407,17 @@ class HostAPI:
             return label_id
         raise BadRequest("That label has been deleted.", 404)
 
-    def _changed(self, description: str) -> Response:
-        self.on_change(description)
-        return Response(200, {"ok": True})
+
+def _defined_here(here: list[Event], label_id: str) -> bool:
+    return any(isinstance(e, LabelDefined) and e.label_id == label_id for e in here)
+
+
+def _outside(callback: Callable, *args) -> None:
+    """Call back into the app. What it does about a request, such as showing
+    the change and viewing the selected notification, is this Mac's own
+    doing, so it runs outside the request's context, where events are named
+    as the other Mac's. (See `made_on()`.)"""
+    contextvars.Context().run(callback, *args)
 
 
 def _thread_ids(request: dict) -> list[str]:
@@ -425,6 +602,10 @@ class RemoteClient:
         """:raises ValueError: If ``url`` isn't an address Propolis can use."""
         self.url = check_address(url)
         self.host = urlsplit(self.url).hostname
+        #: How far the shared inbox's event log had got in the copy being
+        #: shown, if it said. Each change says so, so the other Mac can tell
+        #: what it's done since.
+        self.since: int | None = None
         self._http = httpx2.AsyncClient(
             base_url=self.url + API,
             headers={"Authorization": f"Bearer {code}", "User-Agent": "Propolis"},
@@ -463,7 +644,8 @@ class RemoteClient:
                     message = response.json()["error"]
                 except (ValueError, KeyError, TypeError):
                     pass
-            raise RemoteError(message or f"{self.host} returned {status}.")
+            error = Conflict if status == 409 else RemoteError
+            raise error(message or f"{self.host} returned {status}.")
         return response
 
     async def state(self, etag: str | None = None) -> tuple[dict | None, str | None]:
@@ -486,6 +668,8 @@ class RemoteClient:
 
     async def action(self, action: str, /, **params) -> dict:
         # Positional-only, so an action can itself take a ``name``.
+        if self.since is not None:
+            params["since"] = self.since
         response = await self._request("POST", f"/{action}", json=params)
         return response.json()
 

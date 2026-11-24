@@ -27,6 +27,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -132,11 +133,27 @@ _FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 MAX_SKEW = timedelta(hours=1)
 # Orders a device's events made at the same moment as they were made.
 _SEQUENCE = itertools.count()
+# The device events are being made for, when it isn't the inbox's own. (See
+# `made_on()`.)
+_MADE_ON: ContextVar[str | None] = ContextVar("made_on", default=None)
 
 
 def now() -> str:
     """The current UTC time, precise enough to order things done in a burst."""
     return datetime.now(UTC).strftime(_FORMAT)
+
+
+@contextmanager
+def made_on(device: str) -> Iterator[None]:
+    """Name the events made in this context with ``device``, rather than the
+    inbox's own, such as for Propolis on another Mac triaging through this
+    one. It follows the task across ``await``, and into tasks it starts, but
+    other tasks, such as this Mac's own UI while it waits, aren't affected."""
+    token = _MADE_ON.set(device)
+    try:
+        yield
+    finally:
+        _MADE_ON.reset(token)
 
 
 def start_of_today() -> str:
@@ -243,7 +260,7 @@ class Inbox:
         return {
             "id": f"{next(_SEQUENCE):012d}-{uuid4().hex[:16]}",
             "at": at or self._now(),
-            "device": self.device,
+            "device": _MADE_ON.get() or self.device,
         }
 
     def _now(self) -> str:
@@ -654,6 +671,25 @@ class Store(Inbox):
         self._latest = events[-1].at if events else ""
         self._stale = False
 
+    def position(self) -> int:
+        """How far the event log has got. An event recorded later has a higher
+        position, whatever its time."""
+        # The events table has no INTEGER PRIMARY KEY, so these are SQLite's
+        # own rowids. They only grow, since nothing deletes events (and
+        # Propolis never runs VACUUM, which could renumber them).
+        found = self.db.execute("SELECT coalesce(max(rowid), 0) FROM events")
+        return found.fetchone()[0]
+
+    def made_here_since(self, position: int) -> list[Event]:
+        """The events made on this device, rather than by GitHub or for
+        Propolis on another Mac, recorded after ``position``."""
+        rows = self.db.execute(
+            "SELECT id, at, device, kind, data FROM events "
+            "WHERE rowid > ? AND device = ? ORDER BY rowid",
+            (position, self.device),
+        )
+        return [event for row in rows if (event := from_row(*row)) is not None]
+
     def _save(self, threads: Iterable[Thread]) -> None:
         threads = [_details(thread) for thread in threads]
         with self.db:
@@ -853,9 +889,10 @@ class Store(Inbox):
 
     def snapshot(self) -> dict:
         """Everything Propolis on another Mac needs to show this inbox, as
-        JSON-ready data. (See `Mirror`.)"""
+        JSON-ready data, and how far the event log had got. (See `Mirror`.)"""
         return {
             "login": self.get_meta("login"),
+            "position": self.position(),
             "labels": [
                 {
                     "id": label.id,
@@ -920,6 +957,9 @@ class Mirror(Inbox):
         super().__init__(State(labels={ATTENTION: ATTENTION_LABEL}))
         #: The GitHub account the other Mac is signed in to.
         self.login: str | None = None
+        #: How far the other inbox's event log had got when this copy was
+        #: made, if it said. (See `Store.position()`.)
+        self.position: int | None = None
 
     def load(self, snapshot: dict) -> None:
         """Replace everything with a `Store.snapshot()` of the other inbox.
@@ -950,11 +990,14 @@ class Mirror(Inbox):
                     seen_at=thread["seen_at"],
                     done_at=thread["done_at"],
                 )
+            position = snapshot.get("position")
+            position = None if position is None else int(position)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise ValueError(f"That isn't a Propolis inbox ({exc!r}).") from exc
         self.state = State(labels=labels, threads=threads)
         self._threads = details
         self.login = snapshot.get("login")
+        self.position = position
 
     def _append(self, events: list[Event]) -> None:
         for event in events:

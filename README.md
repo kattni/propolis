@@ -245,6 +245,14 @@ has the code, click **New Code** in the Share This Inbox window.
   through.
 - The other Mac checks the shared inbox every 10 seconds, and straight after
   each change it makes. Problems reaching it show in the status line.
+- The sharing Mac's own triage wins. If it's labelled, unlabelled or marked as
+  done a notification since the other Mac last checked, and the other Mac's
+  change would put that notification somewhere else, that change isn't made,
+  and the other Mac says so. The same goes for renaming or deleting a label the
+  sharing Mac has changed or filed notifications under, and for reordering
+  labels it has reordered. Doing the same thing, such as both marking a
+  notification as done, is fine. The sharing Mac's status line says when it's
+  kept one of its changes.
 - A notification's page shows GitHub signed in as *you*, in Propolis, and **Open
   on GitHub** opens it in your browser, signed in as you. Either one marks the
   notification as read in the shared inbox.
@@ -307,7 +315,7 @@ prerelease instead.
 | `src/propolis/sync.py` | Bringing GitHub into the store: new threads, activity on known ones, failing CI on your pull requests, threads added by hand, and finding discussions' numbers |
 | `src/propolis/activity.py` | Whether a bit of activity needs a response from you |
 | `src/propolis/actions.py` | Changing threads in the store, and on GitHub or the other Mac, best effort |
-| `src/propolis/remote.py` | Sharing an inbox: the local API Propolis on another Mac talks to, one endpoint per action, and the client for triaging through another Mac |
+| `src/propolis/remote.py` | Sharing an inbox: the local API Propolis on another Mac talks to, one endpoint per action, which turns away changes that would undo the sharing Mac's own triage, and the client for triaging through another Mac |
 | `src/propolis/github.py` | A small async client for GitHub's API (using httpx2): notifications, timelines and pushes, failing checks, finding discussions, looking up whether issues and pull requests are open (with the GraphQL API), and turning API URLs into github.com links |
 | `src/propolis/auth.py` | Signing in to GitHub with OAuth device flow |
 | `src/propolis/accounts.py` | The GitHub accounts Propolis triages, each with its own store, or on another Mac |

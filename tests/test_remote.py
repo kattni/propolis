@@ -3,7 +3,14 @@ from dataclasses import replace
 
 import pytest
 
-from propolis.remote import HostAPI, NotPaired, RemoteClient, RemoteError, RemoteServer
+from propolis.remote import (
+    Conflict,
+    HostAPI,
+    NotPaired,
+    RemoteClient,
+    RemoteError,
+    RemoteServer,
+)
 from propolis.store import INBOX, Mirror, Store, Thread
 
 
@@ -49,7 +56,11 @@ def no_slow_refusals(monkeypatch):
 async def serve(host: Store, github, code="s3cret"):
     """Share the host's inbox on a free local port; return a client for it."""
     changes = []
-    api = HostAPI(host, lambda: github, changes.append, lambda: None)
+
+    def kept(what):
+        changes.append(f"kept your change to {what}")
+
+    api = HostAPI(host, lambda: github, changes.append, kept, lambda: None)
     server = RemoteServer(api, code, asyncio.get_running_loop(), port=0)
     server.start()
     client = RemoteClient(f"http://127.0.0.1:{server.port}", "s3cret")
@@ -104,6 +115,43 @@ def test_triaging_through_another_mac():
         "added the label Later",
         "added beeware/toga to Waiting",
         "marked 1 notification as done",
+        "marked 1 notification as done",
+    ]
+
+
+def test_the_sharing_macs_own_triage_wins():
+    host = Store(":memory:")
+    host.place([thread("1"), thread("2")])
+    label = host.create_label("Waiting")
+
+    async def go():
+        server, client, changes = await serve(host, FakeGitHub())
+        try:
+            mirror = Mirror()
+            mirror.load((await client.state())[0])
+            client.since = mirror.position  # As the app does, once it's shown.
+
+            # The other Mac's own changes don't get in each other's way.
+            await client.action("label", label=label.id, threads=["1"])
+            await client.mark_done("1")
+            assert host.get("1").done
+
+            # A change made here since then wins over one that would move it,
+            host.mark_done(["2"])
+            with pytest.raises(Conflict, match="changed this notification"):
+                await client.action("label", label=label.id, threads=["2"])
+            assert host.get("2").done
+            # but doing the same thing is fine.
+            await client.mark_done("2")
+        finally:
+            await client.aclose()
+            server.stop()
+        return changes
+
+    changes = asyncio.run(go())
+    host.close()
+    assert changes[-2:] == [
+        "kept your change to 1 notification",
         "marked 1 notification as done",
     ]
 

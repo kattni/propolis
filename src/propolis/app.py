@@ -36,11 +36,13 @@ from .github import (
 from .macos import SEPARATOR, MenuItem, Pill
 from .remote import (
     PORT,
+    Conflict,
     HostAPI,
     NotPaired,
     RemoteClient,
     RemoteError,
     RemoteServer,
+    conflict_text,
     new_code,
 )
 from .store import (
@@ -146,6 +148,8 @@ ADDED_CHECK_EVERY = 10 * 60
 OPEN_LIMIT = 10
 #: How often (seconds) to check an inbox on another Mac for changes.
 REMOTE_POLL_INTERVAL = 10
+#: The title of the dialog saying the other Mac had already changed something.
+CONFLICT_TITLE = "Already changed on the other Mac"
 
 # Keychain entries, besides the GitHub token: the code another Mac needs to
 # triage this account through this one, and the code for triaging an account
@@ -334,6 +338,7 @@ class Propolis(toga.App):
         # Letting Propolis on another Mac triage this account through this one.
         self.server: RemoteServer | None = None
         self.share_window: toga.Window | None = None
+        #: What the other Mac last did, as a sentence, with when.
         self.last_remote_change = ""
 
         self.view: str = INBOX
@@ -920,7 +925,7 @@ class Propolis(toga.App):
         # While another Mac can triage this inbox, keep saying what it last
         # did, whatever else happens.
         if self.server is not None and self.last_remote_change:
-            text += f"   📡 Remotely {self.last_remote_change}."
+            text += f"   📡 {self.last_remote_change}."
         self.set_status(text)
 
     def set_status(self, text: str):
@@ -1466,7 +1471,15 @@ class Propolis(toga.App):
         finally:
             if remote_inbox is not None:
                 self.remote_changed(remote_inbox)
-        if failures and remote_inbox is not None:
+        if remote_inbox is None:
+            return
+        kept = [thread_id for thread_id, exc in failures if isinstance(exc, Conflict)]
+        failures = [f for f in failures if not isinstance(f[1], Conflict)]
+        if kept:
+            await self.main_window.dialog(
+                toga.InfoDialog(CONFLICT_TITLE, conflict_text(len(kept), len(threads)))
+            )
+        if failures:
             await self.main_window.dialog(
                 toga.ErrorDialog(
                     "Couldn't change the other Mac's inbox",
@@ -2222,6 +2235,7 @@ class Propolis(toga.App):
             self.local_store,
             github=lambda: self.github,
             on_change=self.on_remote_change,
+            on_conflict=self.on_remote_conflict,
             on_refresh=self.on_refresh_requested,
         )
         port = self.share_port()
@@ -2325,9 +2339,17 @@ class Propolis(toga.App):
 
     def on_remote_change(self, description: str) -> None:
         """The other Mac changed this inbox: show it, and say so."""
-        self.last_remote_change = f"{description} at {datetime.now():%H:%M}"
+        self.last_remote_change = f"Remotely {description} at {datetime.now():%H:%M}"
         self.report(self.status_text)  # Adds the note about the change.
         self.reload()
+
+    def on_remote_conflict(self, what: str) -> None:
+        """The other Mac tried to change something you'd changed since it last
+        looked: say that your change stands."""
+        self.last_remote_change = (
+            f"Kept your change to {what} over the other Mac's at {datetime.now():%H:%M}"
+        )
+        self.report(self.status_text)
 
     def on_refresh_requested(self) -> None:
         if self.github is not None:
@@ -2474,6 +2496,8 @@ class Propolis(toga.App):
                 return  # Out of date already.
             if snapshot is not None:
                 remote.mirror.load(snapshot)
+                # Changes from now on are made having seen this.
+                remote.client.since = remote.mirror.position
         except NotPaired as exc:
             self.report(
                 f"⚠️ {exc} If it's made a new one, choose File → Disconnect from "
@@ -2503,14 +2527,20 @@ class Propolis(toga.App):
         remote.pending += 1
 
         async def send():
+            dialog = None
             try:
                 await remote.client.action(action, **params)
+            except Conflict as exc:
+                dialog = toga.InfoDialog(CONFLICT_TITLE, str(exc))
             except RemoteError as exc:
-                await self.main_window.dialog(
-                    toga.ErrorDialog("Couldn't change the other Mac's inbox", str(exc))
+                dialog = toga.ErrorDialog(
+                    "Couldn't change the other Mac's inbox", str(exc)
                 )
             finally:
+                # Fetch the real result first, to show behind the dialog.
                 self.remote_changed(remote)
+            if dialog is not None:
+                await self.main_window.dialog(dialog)
 
         self.loop.create_task(send())
 
