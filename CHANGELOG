@@ -1,5 +1,18 @@
 # Propolis Release Notes
 
+## 0.1.4 (28 Nov 2026)
+
+* When you triage an inbox shared from another Mac, the sharing Mac's own
+  triage wins. If it has labelled, unlabelled or marked a thread as done since
+  your Mac last checked, and your change would put the thread somewhere else,
+  your change isn't made, and Propolis says so. The same goes for renaming or
+  deleting a label the sharing Mac has changed or filed threads under, and for
+  reordering labels it has reordered. Doing the same thing on both Macs, such
+  as both marking a thread as done, is fine.
+* The sharing Mac's status line says when it has kept one of its changes over
+  the other Mac's.
+* If either Mac has a Propolis from before 0.1.4, sharing works as it did.
+
 ## 0.1.3 (19 Nov 2026)
 
 * Done only lists the threads marked as done in the last seven days.
