@@ -229,8 +229,10 @@ signed in to GitHub yet can connect, since an account's history is one
 account's.
 
 To stop, choose **File → Disconnect from Other Mac** on the Mac that's
-connected, or turn sharing off on the sharing Mac. To turn away every Mac that
-has the code, click **New Code** in the Share This Inbox window.
+connected, or **File → Unshare This Inbox** on the sharing Mac, which takes the
+place of **Share This Inbox…** while sharing is on. The code stays the same if
+you share again. To turn away every Mac that has it, click **New Code** in the
+Share This Inbox window, after unsharing if you've closed it.
 
 ### Things to know
 

@@ -629,8 +629,9 @@ class Propolis(toga.App):
             group=toga.Group.FILE,
             section=2,
         )
+        # Reads "Unshare This Inbox" while sharing; see name_share_command.
         self.share_cmd = toga.Command(
-            self.on_show_share,
+            self.on_share,
             "Share This Inbox…",
             tooltip="Let Propolis on another Mac triage this account's notifications "
             "through this one, so that Mac doesn't need to sign in to GitHub.",
@@ -2244,6 +2245,7 @@ class Propolis(toga.App):
         except OSError as exc:
             return f"Couldn't share this inbox on port {port}: {exc.strerror or exc}"
         self.server.start()
+        self.name_share_command()
         self.update_title()
         self.report(self.status_text)
         return None
@@ -2254,10 +2256,31 @@ class Propolis(toga.App):
             self.server.stop()
             self.server = None
             self.last_remote_change = ""
+            self.name_share_command()
             self.update_title()
             self.report(self.status_text)
 
-    def on_show_share(self, command=None, **kwargs):
+    def unshare(self) -> None:
+        """Stop sharing, and don't share next time."""
+        self.local_store.set_meta("share", None)
+        self.stop_sharing()
+
+    def name_share_command(self) -> None:
+        """Say in the File menu what the command does now: share, or unshare."""
+        self.share_cmd.text = (
+            "Share This Inbox…" if self.server is None else "Unshare This Inbox"
+        )
+        self.commands.add(self.share_cmd)  # Rebuilds the menu, with the new name.
+
+    def on_share(self, command=None, **kwargs):
+        if self.server is None:
+            self.show_share()
+            return
+        self.unshare()
+        if self.share_window in self.windows:
+            self.share_switch.value = False
+
+    def show_share(self):
         if self.share_window in self.windows:
             self.share_window.show()
             return
@@ -2276,8 +2299,7 @@ class Propolis(toga.App):
                     return
                 self.local_store.set_meta("share", "on")
             else:
-                self.local_store.set_meta("share", None)
-                self.stop_sharing()
+                self.unshare()
             message.text = ""
 
         def new(widget, **kwargs):
