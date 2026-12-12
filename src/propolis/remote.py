@@ -632,6 +632,14 @@ class RemoteClient:
             )
         tunnel = status in {502, 503, 504} or 520 <= status <= 530
         if tunnel and not _is_json(response):
+            if status == 530 and "1033" in response.text:
+                # Cloudflare's error 1033: no cloudflared is connected for the
+                # tunnel, so the other Mac itself can't be reached.
+                raise RemoteError(
+                    f"{self.host} is there, but the other Mac's tunnel is "
+                    "offline. Is that Mac awake and online, with cloudflared "
+                    "running?"
+                )
             # From the tunnel, which can't reach Propolis behind it.
             raise RemoteError(
                 f"{self.host} is there, but Propolis isn't answering through it. Is "

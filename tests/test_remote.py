@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import replace
 
+import httpx2
 import pytest
 
 from propolis.remote import (
@@ -187,3 +188,22 @@ def test_stopping_turns_away_open_connections():
 
     asyncio.run(go())
     host.close()
+
+
+def test_an_offline_tunnel_says_so():
+    # Cloudflare's reply when no cloudflared is connected for the tunnel.
+    tunnel = httpx2.MockTransport(
+        lambda request: httpx2.Response(530, text="error code: 1033")
+    )
+
+    async def go():
+        client = RemoteClient(
+            "https://propolis.example.com", "s3cret", transport=tunnel
+        )
+        try:
+            with pytest.raises(RemoteError, match="tunnel is offline"):
+                await client.state()
+        finally:
+            await client.aclose()
+
+    asyncio.run(go())
