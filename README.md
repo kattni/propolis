@@ -50,7 +50,9 @@ you. A failing CI run on one of your pull requests does count.
     open, purple when merged, completed or resolved, red for a pull request
     closed without merging, and grey for drafts, issues not planned,
     duplicates and the like. Propolis looks the state up after each new bit of
-    activity, so a thread's icon is grey until then. VoiceOver reads each
+    activity, so a thread's icon is grey until then, and checks open and draft
+    pull requests each time it checks GitHub, since GitHub doesn't send a
+    notification when one is marked as ready for review. VoiceOver reads each
     icon's meaning, such as "Merged pull request".
   - The Updated column shows the date and time of GitHub's latest activity,
     in your time zone.
