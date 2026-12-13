@@ -101,6 +101,17 @@ def test_states_are_looked_up_again_after_activity(store):
     assert ids(store.threads_to_look_up(10)) == ["1"]
 
 
+def test_open_pull_requests_are_always_looked_up(store):
+    # Marking one as ready for review sends no notification, so it isn't
+    # activity.
+    store.place([replace(thread(n), type="PullRequest") for n in ("1", "2")])
+    checked = "2026-11-01T10:00:00Z"
+    store.set_states([("1", "draft", checked), ("2", "merged", checked)])
+    assert ids(store.threads_to_look_up(10)) == ["1"]
+    store.mark_done(["1"])
+    assert store.threads_to_look_up(10) == []
+
+
 def test_inbox_goes_by_activity_that_needs_a_response(store):
     store.place(
         [thread("1", "2026-11-01T10:00:00Z"), thread("2", "2026-11-02T10:00:00Z")]

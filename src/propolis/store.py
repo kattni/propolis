@@ -777,14 +777,26 @@ class Store(Inbox):
     def threads_to_look_up(self, limit: int) -> list[Thread]:
         """Up to ``limit`` issues, pull requests and discussions whose state
         hasn't been looked up since their last activity, ones not done first,
-        then the most recently active."""
+        then the most recently active.
+
+        Open and draft pull requests that aren't done are looked up every
+        time: marking one as ready for review, or as a draft, sends no
+        notification, so it isn't activity.
+        """
         found = sorted(
             (
                 thread
                 for thread in self._threads.values()
                 if thread.type in ("Issue", "PullRequest", "Discussion")
                 and thread.url is not None
-                and thread.state_checked_at != thread.updated_at
+                and (
+                    thread.state_checked_at != thread.updated_at
+                    or (
+                        thread.type == "PullRequest"
+                        and thread.state in ("open", "draft")
+                        and not self.get(thread.id).done
+                    )
+                )
             ),
             key=lambda thread: thread.updated_at,
             reverse=True,
