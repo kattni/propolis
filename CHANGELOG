@@ -1,5 +1,15 @@
 # Propolis Release Notes
 
+## 0.1.6 (13 Dec 2026)
+
+* A pull request's icon no longer says it's a draft after it's been marked as
+  ready for review, or open after it's been made a draft. GitHub sends no
+  notification for either, so Propolis now checks open and draft pull
+  requests each time it checks GitHub.
+* When the other Mac's tunnel is offline, Propolis says so, and asks whether
+  that Mac is awake and online, with cloudflared running. Before, it asked
+  whether Propolis was open and sharing there.
+
 ## 0.1.5 (03 Dec 2026)
 
 * You can stop sharing an inbox from the File menu. While sharing is on,
